@@ -46,6 +46,11 @@ jobs:
           cd repository/build
           make -f plugin_crashcapture86_${{ matrix.side }}.make config=${{ matrix.config }}_x86
 
+      - name: Rename server release binary
+        if: matrix.side == 'sv' && matrix.config == 'release'
+        run: |
+          mv repository/bin/x86/${{ matrix.dir }}/plugin_crashcapture86_sv.so repository/bin/x86/${{ matrix.dir }}/gmsv_crashcapture_linux.so
+
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
