@@ -271,6 +271,139 @@ namespace CrashCapture {
                 }
             }
         }
+
+        // --- gm.phys.sleep_friction_guard (PATCH_DETOUR, x86 only) ---
+        // CSleepObjects::ProcessActiveObjects walks each CALLBACK_GLOBAL_FRICTION object's friction
+        // synapse list and reads partner->l_obj->client_data->m_callbacks with no checks (+0xd0).
+        // A stale contact point there gives a garbage l_obj or a null client_data. Pre-walk every
+        // list the original will walk; for an object whose list is broken, clear its
+        // global-friction bit for this call so the original skips it, then restore the bit.
+        static const int kSlpElems = 0x4; // CSleepObjects::m_activeObjects.m_pMemory
+        static const int kSlpCount = 0x10; // CSleepObjects::m_activeObjects.m_Size
+        static const int kPoIvp = 0x8; // CPhysicsObject::m_pObject
+        static const int kPoFlags = 0x34; // CPhysicsObject::m_callbacks (low byte)
+        static const int kPoRead = 0x38;
+        static const uint8_t kPoGlobalFriction = 0x02; // CALLBACK_GLOBAL_FRICTION
+        static const int kIvpFriction = 0x28; // IVP_Real_Object -> first friction synapse
+        static const int kIvpClient = 0xA0; // IVP_Real_Object::client_data
+        static const int kIvpRead = 0xA4;
+        static const int kSynObj = 0x8; // IVP_Synapse_Friction::l_obj
+        static const int kSynCpOff = 0xC; // IVP_Synapse_Friction::contact_point_offset (short)
+        static const int kSynRead = 0x10;
+        static const int kCpSyn0 = 0x8, kCpSyn1 = 0x1C; // IVP_Contact_Point::synapse[0/1]
+        static const uint32_t kSlpMaxWalk = 4096;
+        static const int kSlpMaxCleared = 32;
+
+        // known-readable pages for one scan, so a dense contact set costs few msync calls
+        struct SlpPageCache { uintptr_t pg[16]; int n; };
+
+        static bool SlpReadable(SlpPageCache* c, uintptr_t a, size_t n)
+        {
+            if (!a || a + n < a) return false;
+            uintptr_t last = (a + n - 1) & ~(uintptr_t)0xFFF;
+            for (uintptr_t pg = a & ~(uintptr_t)0xFFF; ; pg += 0x1000) {
+                bool known = false;
+                int cached = c->n < 16 ? c->n : 16;
+                for (int i = 0; i < cached; ++i) if (c->pg[i] == pg) { known = true; break; }
+                if (!known) {
+                    if (!Mem::IsReadable((void*)pg, 1)) return false;
+                    c->pg[c->n++ % 16] = pg;
+                }
+                if (pg == last) return true;
+            }
+        }
+
+        static bool SlpVptrOk(uintptr_t obj)
+        {
+            CacheIvpBounds();
+            if (!g_vpImgLo) return true; // fail open
+            uintptr_t v = *(uintptr_t*)obj;
+            return !(v & 3) && v >= g_vpImgLo && v < g_vpImgHi;
+        }
+
+        // an IVP_Real_Object whose client_data is a live CPhysicsObject pointing back at it
+        static bool SlpIvpObjOk(SlpPageCache* c, uintptr_t ivp)
+        {
+            if (!ivp || (ivp & 3) || !SlpReadable(c, ivp, kIvpRead) || !SlpVptrOk(ivp)) return false;
+            uintptr_t po = *(uintptr_t*)(ivp + kIvpClient);
+            if (!po || (po & 3) || !SlpReadable(c, po, kPoRead) || !SlpVptrOk(po)) return false;
+            return *(uintptr_t*)(po + kPoIvp) == ivp;
+        }
+
+        // mirror the original walk for one active object (ProcessActiveObjects+0x98..+0xd4)
+        static bool SlpFrictionListOk(SlpPageCache* c, uintptr_t po)
+        {
+            uintptr_t ivp = *(uintptr_t*)(po + kPoIvp);
+            if (!SlpIvpObjOk(c, ivp)) return false;
+            uintptr_t syn = *(uintptr_t*)(ivp + kIvpFriction);
+            for (uint32_t steps = 0; syn; ++steps) {
+                if (steps >= kSlpMaxWalk || (syn & 3) || !SlpReadable(c, syn, kSynRead)) return false;
+                uintptr_t cp = syn + (intptr_t)*(int16_t*)(syn + kSynCpOff);
+                uintptr_t other = (cp + kCpSyn0 != syn) ? cp + kCpSyn0 : cp + kCpSyn1;
+                if ((other & 3) || !SlpReadable(c, other, kSynRead)) return false;
+                if (!SlpIvpObjOk(c, *(uintptr_t*)(other + kSynObj))) return false;
+                syn = *(uintptr_t*)syn; // next
+            }
+            return true;
+        }
+
+        typedef void (*Fn_pao)(void*, void*, void*);
+        static Fn_pao o_pao = 0;
+        static volatile uint32_t g_paoSkips = 0;
+
+        static void h_pao(void* self, void* env, void* ev)
+        {
+            uintptr_t cleared[kSlpMaxCleared];
+            int nCleared = 0;
+            if (self && Mem::IsReadable(self, kSlpCount + 4)) {
+                int count = *(int*)((char*)self + kSlpCount);
+                uintptr_t elems = *(uintptr_t*)((char*)self + kSlpElems);
+                SlpPageCache pc;
+                pc.n = 0;
+                if (count > 0 && (count > 0x10000 || !SlpReadable(&pc, elems, (size_t)count * 4))) {
+                    Log::Debug("[CC-PATCH] ProcessActiveObjects skipped: active vector unreadable "
+                               "(0x%lx, %d)\n", (unsigned long)elems, count);
+                    return;
+                }
+                for (int i = 0; i < count; ++i) {
+                    uintptr_t po = ((uintptr_t*)elems)[i];
+                    if (!po || (po & 3) || !SlpReadable(&pc, po, kPoRead)) {
+                        Log::Debug("[CC-PATCH] ProcessActiveObjects skipped: stale active object 0x%lx\n",
+                                   (unsigned long)po);
+                        return;
+                    }
+                    if (!(*(uint8_t*)(po + kPoFlags) & kPoGlobalFriction)) continue;
+                    if (SlpFrictionListOk(&pc, po)) continue;
+                    if (nCleared == kSlpMaxCleared) {
+                        Log::Debug("[CC-PATCH] ProcessActiveObjects skipped: too many stale friction lists\n");
+                        return;
+                    }
+                    cleared[nCleared++] = po;
+                }
+            }
+
+            for (int i = 0; i < nCleared; ++i)
+                *(uint8_t*)(cleared[i] + kPoFlags) &= (uint8_t)~kPoGlobalFriction;
+
+            o_pao(self, env, ev);
+
+            if (!nCleared) return;
+            // restore the bit on objects still in the active vector (the callbacks only play sounds,
+            // but don't write through a pointer that may have gone away)
+            int count = *(int*)((char*)self + kSlpCount);
+            uintptr_t* elems = *(uintptr_t**)((char*)self + kSlpElems);
+            for (int i = 0; i < nCleared; ++i) {
+                for (int j = 0; j < count; ++j) {
+                    if (elems[j] != cleared[i]) continue;
+                    *(uint8_t*)(cleared[i] + kPoFlags) |= kPoGlobalFriction;
+                    break;
+                }
+            }
+            uint32_t n = ++g_paoSkips;
+            if (n <= 8)
+                Log::Debug("[CC-PATCH] ProcessActiveObjects: skipped %d object(s) with a stale friction "
+                           "synapse (first 0x%lx)\n", nCleared, (unsigned long)cleared[0]);
+        }
     #endif
 
     #if defined(CC_X86)
@@ -1210,6 +1343,25 @@ namespace CrashCapture {
                 (void**)&o_hull_del,
                 true,   // default_on: proven crash fix (issues 50/52, both unrecoverable)
                 false,  // hot_safe: reachable from the entity-delete/level-shutdown path, no live toggle
+                false,
+            },
+            {
+                "gm.phys.sleep_friction_guard",
+                "gmod vphysics friction-callback UAF (stale contact point in an active object's friction list)",
+                "skip CSleepObjects::ProcessActiveObjects' global-friction walk for an object whose friction synapse partner is stale or has no CPhysicsObject",
+                CC_PATCH_DETOUR,
+                CC_SIG("patch.process_active_objects", "vphysics",
+                    "55 66 0F EF C0 66 0F EF C9 89 E5 57 56 53 83 EC 3C 8B 45 0C 8B 7D 08 F2 0F 5A 80 1C 01 00 00",
+                    CC_END),
+                0,
+                {0x55,0x66,0x0F,0xEF,0xC0,0x66,0x0F,0xEF,0xC9,0x89,0xE5,0x57,0x56,0x53,0x83,0xEC,0x3C},
+                {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1},
+                {0},
+                17,
+                (void*)h_pao,
+                (void**)&o_pao,
+                true,   // default_on: crash fix (ProcessActiveObjects+0xd0, null/garbage client_data)
+                false,  // hot_safe: runs inside CPhysicsEnvironment::Simulate, no live toggle
                 false,
             },
         #elif defined(CC_X64)
