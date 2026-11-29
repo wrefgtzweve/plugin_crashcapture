@@ -272,6 +272,61 @@ namespace CrashCapture {
             }
         }
 
+        // --- gm.phys.time_manager_teardown (PATCH_DETOUR, x86 only) ---
+        // ~IVP_Time_Manager drains min_hash with `while (counter) { ev = elems[first].element;
+        // remove_minlist_elem(ev->index); delete ev; }`. A drifted counter (nonzero with first ==
+        // 0xFFFF) reads slot 0xFFFF past the array and derefs whatever is there (crash7: null ev).
+        // Drain it here with the chain bounds and each event's vtable checked, then zero the
+        // counter so the original only deletes the event manager and the min-list.
+        static const int kTmMinHash = 0x8; // IVP_Time_Manager::min_hash
+        static const int kMlElems = 0x4; // IVP_U_Min_List::elems
+        static const int kMlFirst = 0x10; // IVP_U_Min_List::first_element
+        static const int kMlCounter = 0x14; // IVP_U_Min_List::counter
+
+        typedef void (*Fn_tm_dtor)(void*);
+        static Fn_tm_dtor o_tm_dtor = 0;
+
+        static void h_tm_dtor(void* self)
+        {
+            char* mh = (self && Mem::IsReadable(self, kTmMinHash + 4))
+                ? *(char**)((char*)self + kTmMinHash) : NULL;
+            if (!mh || !Mem::IsReadable(mh, kMlCounter + 4)) {
+                Log::Debug("[CC-PATCH] ~IVP_Time_Manager skipped: min_hash 0x%lx unreadable\n",
+                           (unsigned long)(uintptr_t)mh);
+                return; // teardown: leak rather than fault
+            }
+            if (!g_mlRemove) g_mlRemove = (Fn_ml_remove)Sig::Get("patch.remove_minlist_elem");
+
+            uint32_t cap = *(uint16_t*)(mh + kMlCap);
+            uintptr_t elems = *(uintptr_t*)(mh + kMlElems);
+            uint32_t dropped = 0;
+            for (uint32_t guard = 0; guard <= cap; ++guard) {
+                uint32_t idx = *(uint32_t*)(mh + kMlFirst);
+                if (idx == kMlUnused) break; // chain empty
+                if (idx >= cap || !elems || !g_mlRemove) {
+                    Log::Debug("[CC-PATCH] ~IVP_Time_Manager: head index %u out of range (cap %u), "
+                               "abandoning %u event(s)\n", (unsigned)idx, (unsigned)cap,
+                               (unsigned)*(uint32_t*)(mh + kMlCounter));
+                    break;
+                }
+                char* slot = (char*)elems + (uintptr_t)idx * kMlSlot;
+                if (!Mem::IsReadable(slot, kMlSlot)) break;
+                void* ev = *(void**)(slot + kMlElement);
+                uintptr_t target = 0;
+                g_mlRemove((void*)mh, idx);
+                if (ElemDispatchable(ev, 4, &target))
+                    ((void (*)(void*))target)(ev); // deleting destructor
+                else
+                    ++dropped;
+            }
+            uint32_t left = *(uint32_t*)(mh + kMlCounter);
+            if (dropped || left)
+                Log::Debug("[CC-PATCH] ~IVP_Time_Manager: dropped %u stale event(s), counter drift %u\n",
+                           (unsigned)dropped, (unsigned)left);
+            *(uint32_t*)(mh + kMlCounter) = 0; // original loop is a no-op now
+            o_tm_dtor(self);
+        }
+
         // --- gm.phys.sleep_friction_guard (PATCH_DETOUR, x86 only) ---
         // CSleepObjects::ProcessActiveObjects walks each CALLBACK_GLOBAL_FRICTION object's friction
         // synapse list and reads partner->l_obj->client_data->m_callbacks with no checks (+0xd0).
@@ -1343,6 +1398,25 @@ namespace CrashCapture {
                 (void**)&o_hull_del,
                 true,   // default_on: proven crash fix (issues 50/52, both unrecoverable)
                 false,  // hot_safe: reachable from the entity-delete/level-shutdown path, no live toggle
+                false,
+            },
+            {
+                "gm.phys.time_manager_teardown",
+                "gmod IVP time-manager teardown (min-list counter drift / stale event)",
+                "drain ~IVP_Time_Manager's event min-list by its chain instead of its counter, skipping null or stale events",
+                CC_PATCH_DETOUR,
+                CC_SIG("patch.time_manager_dtor", "vphysics",
+                    "55 89 E5 57 56 53 83 EC 0C 8B 5D 08 EB 21 66 90 8B 46 10",
+                    CC_END),
+                0,
+                {0x55,0x89,0xE5,0x57,0x56,0x53,0x83,0xEC,0x0C,0x8B,0x5D,0x08,0xEB,0x21},
+                {1,1,1,1,1,1,1,1,1,1,1,1,1,1},
+                {0},
+                14,
+                (void*)h_tm_dtor,
+                (void**)&o_tm_dtor,
+                true,   // default_on: crash fix (~IVP_Time_Manager+0x1f on level change)
+                false,  // hot_safe: level-shutdown path, no live toggle
                 false,
             },
             {
