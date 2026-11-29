@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [sv, cl]
+        side: [sv]
         config: [debug, release]
         include:
           - config: debug

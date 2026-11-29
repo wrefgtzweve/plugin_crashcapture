@@ -50,6 +50,4 @@ local function setup(params)
 end
 
 setup { prefix = "_sv", serverside = true,  bitness = "86" }
-setup { prefix = "_cl", serverside = false, bitness = "86" }
 setup { prefix = "_sv", serverside = true,  bitness = "64" }
-setup { prefix = "_cl", serverside = false, bitness = "64" }
